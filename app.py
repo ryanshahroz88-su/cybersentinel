@@ -85,7 +85,9 @@ def save_settings(vt_key, gsb_key):
     if gsb_key is not None:
         data["gsb_key"] = gsb_key
     with _lock:
-        with open(SETTINGS_PATH, "w", encoding="utf-8") as fh:
+        # Create with owner-only permissions from the start (API keys inside).
+        fd = os.open(SETTINGS_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh)
     try:
         os.chmod(SETTINGS_PATH, 0o600)
@@ -116,7 +118,8 @@ def add_history(entry):
         items.insert(0, entry)
         items = items[:MAX_HISTORY]
         try:
-            with open(HISTORY_PATH, "w", encoding="utf-8") as fh:
+            fd = os.open(HISTORY_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(items, fh)
         except Exception:
             pass
@@ -131,16 +134,39 @@ def now_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
+def _url_host_is_private(url):
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return True
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return True
+    return is_private_host(host)
+
+
 def http_fetch(url, timeout=12, method="GET", data=None, headers=None,
-               read_limit=400_000, follow=True):
+               read_limit=400_000, follow=True, _validate=True):
     """Fetch a URL. Returns (status, headers_dict_lower, body_bytes, final_url).
-    Raises on network failure so callers can report 'could not be checked'."""
+    Raises on network failure so callers can report 'could not be checked'.
+    Only http/https URLs are fetched, and redirects to private/internal
+    addresses are refused (SSRF protection)."""
+    if urllib.parse.urlparse(url).scheme not in ("http", "https"):
+        raise ValueError("Only http/https URLs can be fetched.")
+    if _validate and _url_host_is_private(url):
+        raise ValueError("Private/internal addresses are refused.")
     req_headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
-    opener = urllib.request.build_opener()
-    if not follow:
+    if follow:
+        class SafeRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                if _validate and _url_host_is_private(newurl):
+                    raise urllib.error.URLError(
+                        "Redirect to a private/internal address was refused.")
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+        opener = urllib.request.build_opener(SafeRedirect)
+    else:
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, *args, **kwargs):
                 return None
@@ -165,7 +191,7 @@ def doh(name, rtype):
     """DNS-over-HTTPS lookup (works even where direct DNS is blocked)."""
     url = "https://dns.google/resolve?" + urllib.parse.urlencode(
         {"name": name, "type": rtype})
-    status, _h, body, _f = http_fetch(url, timeout=10)
+    status, _h, body, _f = http_fetch(url, timeout=10, _validate=False)
     data = json.loads(body.decode("utf-8", "replace"))
     answers = []
     for ans in data.get("Answer", []):
@@ -183,29 +209,55 @@ def clean_domain(raw):
     return raw
 
 
+def _ip_is_private(ip):
+    # 198.18.0.0/15 is benchmarking space some resolvers return for public
+    # names; it is not a real private target, so allow it.
+    if isinstance(ip, ipaddress.IPv4Address) and \
+            ip in ipaddress.ip_network("198.18.0.0/15"):
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved \
+        or ip.is_multicast or ip.is_unspecified
+
+
 def is_private_host(host):
-    """SSRF guard: refuse localhost and private/reserved addresses."""
-    if not host or host in ("localhost",) or host.endswith(".local") or host.endswith(".internal"):
+    """SSRF guard: refuse localhost and private/reserved addresses, including
+    alternate IP encodings (127.1, 0x7f.0.0.1, 0177.0.0.1, 2130706433) and
+    hostnames that resolve to private addresses."""
+    host = (host or "").strip().lower().strip("[]").rstrip(".")
+    if not host or host == "localhost" or host.endswith(".localhost") \
+            or host.endswith(".local") or host.endswith(".internal"):
         return True
     try:
-        ip = ipaddress.ip_address(host)
-        return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved \
-            or ip.is_multicast or ip.is_unspecified
+        return _ip_is_private(ipaddress.ip_address(host))
     except ValueError:
         pass
-    # Resolve via DoH and check every A record.
+    # Alternate numeric IP forms that ipaddress rejects but resolvers accept.
+    labels = host.split(".")
+    if all(re.fullmatch(r"0[xX][0-9a-fA-F]+|[0-9]+", label) for label in labels):
+        try:
+            packed = socket.inet_aton(host)
+        except OSError:
+            return True  # numeric-looking but unparseable: refuse
+        return _ip_is_private(ipaddress.ip_address(socket.inet_ntoa(packed)))
+    # Resolve with the system resolver (covers A + AAAA) and check every IP.
     try:
-        for rec in doh(host, "A"):
-            try:
-                ip = ipaddress.ip_address(rec)
-            except ValueError:
-                continue
-            # 198.18.0.0/15 is benchmarking space some resolvers return for
-            # public names; it is not a real private target, so allow it.
-            if ip in ipaddress.ip_network("198.18.0.0/15"):
-                continue
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
-                return True
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+        resolved = {info[4][0] for info in infos}
+        if resolved:
+            return any(_ip_is_private(ipaddress.ip_address(ip)) for ip in resolved)
+    except Exception:
+        pass
+    # Fallback: DNS-over-HTTPS A + AAAA records.
+    try:
+        for rtype in ("A", "AAAA"):
+            for rec in doh(host, rtype):
+                try:
+                    if _ip_is_private(ipaddress.ip_address(rec)):
+                        return True
+                except ValueError:
+                    continue
     except Exception:
         pass
     return False
@@ -647,13 +699,27 @@ TECH_SIGNATURES = [
 ]
 
 
+DOMAIN_RE = re.compile(
+    r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$")
+
+
+def _is_valid_domain(domain):
+    if DOMAIN_RE.match(domain or ""):
+        return True
+    try:  # a literal public IPv4 is also scannable
+        ipaddress.IPv4Address(domain)
+        return True
+    except Exception:
+        return False
+
+
 def domain_scan(raw_domain, permission_confirmed):
     domain = clean_domain(raw_domain)
-    if not domain or "." not in domain or " " in domain:
-        return {"error": "Please enter a valid domain, for example yourcompany.com"}
-    if is_private_host(domain):
+    if domain and is_private_host(domain):
         return {"error": "Private/internal addresses are refused in external scan mode. "
                          "Use the Internal Network module for lab networks."}
+    if not _is_valid_domain(domain):
+        return {"error": "Please enter a valid domain, for example yourcompany.com"}
 
     findings = []
     checks = []
@@ -1136,6 +1202,10 @@ def redirect_chain(url, max_hops=8):
     chain = []
     current = url
     for _ in range(max_hops):
+        if _url_host_is_private(current):
+            chain.append({"url": current,
+                          "status": "blocked (private/internal or non-http)"})
+            break
         try:
             status, headers, _b, _f = http_fetch(current, timeout=12,
                                                  method="HEAD", follow=False)
@@ -1179,13 +1249,18 @@ def phishing_check(raw_url):
     if "://" not in url:
         url = "https://" + url
     parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return {"error": "Only http/https links can be checked. "
+                         "Other schemes (file:, ftp:, etc.) are refused."}
     host = (parsed.netloc or "").lower()
-    hostname = host.split("@")[-1].split(":")[0]
+    hostname = host.split("@")[-1].split(":")[0].rstrip(".")
     domain = clean_domain(hostname)
     if not hostname or "." not in hostname:
         return {"error": "That does not look like a valid link."}
     if is_private_host(hostname):
         return {"error": "Private/internal addresses are refused. Check public links only."}
+    if not _is_valid_domain(hostname):
+        return {"error": "That does not look like a valid link."}
 
     if "@" in parsed.netloc:
         add(45, "High", "Link uses the @ trick",
@@ -1220,9 +1295,17 @@ def phishing_check(raw_url):
             "%s is an IP-logger service." % hostname,
             "Opening it records your IP address, device and approximate location for whoever sent it.",
             "Do not open it. If you already did, it cannot harm the device by itself, but expect targeted follow-up scams.")
-    if parsed.port and parsed.port not in (80, 443):
-        add(15, "Medium", "Unusual port in the link (%d)" % parsed.port,
-            "The link connects to port %d instead of the normal web ports." % parsed.port,
+    try:
+        url_port = parsed.port
+    except ValueError:
+        url_port = None
+        add(15, "Medium", "Invalid port in the link",
+            "The link contains a port number outside the valid range.",
+            "Legitimate websites never use invalid ports; malformed links are used to confuse users and filters.",
+            "Do not open malformed links from messages.")
+    if url_port and url_port not in (80, 443):
+        add(15, "Medium", "Unusual port in the link (%d)" % url_port,
+            "The link connects to port %d instead of the normal web ports." % url_port,
             "Legitimate public websites almost never ask users to visit odd ports; phishing kits often run there.",
             "Be suspicious of links with :port numbers from messages.")
     # Brand impersonation / typosquatting
@@ -2359,75 +2442,125 @@ show("dashboard");
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "CyberSentinel/" + VERSION
+    timeout = 60  # drop stalled connections instead of hanging a thread
 
     def log_message(self, fmt, *args):  # keep the console clean
         pass
+
+    def _security_headers(self, csp):
+        self.send_header("Content-Security-Policy", csp)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+
+    def _host_ok(self):
+        # DNS-rebinding defence: only answer to our own loopback names.
+        host = (self.headers.get("Host") or "").strip().lower()
+        return host in ("127.0.0.1", "127.0.0.1:%d" % PORT,
+                        "localhost", "localhost:%d" % PORT)
+
+    def _origin_ok(self):
+        # CSRF defence: browsers send Origin on POST; it must be our own page.
+        origin = self.headers.get("Origin")
+        if origin is None:
+            return True  # non-browser local client (curl etc.)
+        return origin in ("http://127.0.0.1:%d" % PORT,
+                          "http://localhost:%d" % PORT)
 
     def _send_json(self, obj, status=200):
         body = json.dumps(obj).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        self._security_headers("default-src 'none'; frame-ancestors 'none'")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
     def _read_json(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > 30_000_000:
-            return {}
+        """Returns (data, error_status). error_status is None on success."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            return {}, 400
+        if length < 0:
+            return {}, 400
+        if length > 40_000_000:
+            return {}, 413
         raw = self.rfile.read(length) if length else b"{}"
         try:
-            return json.loads(raw.decode("utf-8", "replace"))
+            data = json.loads(raw.decode("utf-8", "replace"))
         except Exception:
-            return {}
+            return {}, None
+        return (data if isinstance(data, dict) else {}), None
 
     def do_GET(self):
+        if not self._host_ok():
+            self._send_json({"error": "forbidden host"}, 403)
+            return
         if self.path in ("/", "/index.html"):
             body = PAGE.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self._security_headers(
+                "default-src 'self'; script-src 'unsafe-inline'; "
+                "style-src 'unsafe-inline'; img-src data:; "
+                "frame-ancestors 'none'; base-uri 'none'")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
         else:
             self._send_json({"error": "not found"}, 404)
 
+    @staticmethod
+    def _str(data, key):
+        value = data.get(key, "")
+        return value if isinstance(value, str) else ""
+
     def do_POST(self):
-        data = self._read_json()
+        if not self._host_ok() or not self._origin_ok():
+            self._send_json({"error": "forbidden origin/host"}, 403)
+            return
+        if not (self.headers.get("Content-Type") or "").lower().startswith("application/json"):
+            self._send_json({"error": "Content-Type must be application/json"}, 415)
+            return
+        data, err = self._read_json()
+        if err:
+            self._send_json({"error": "bad request"}, err)
+            return
         try:
             if self.path == "/api/domain-scan":
-                self._send_json(domain_scan(data.get("domain", ""),
+                self._send_json(domain_scan(self._str(data, "domain"),
                                             bool(data.get("permission"))))
             elif self.path == "/api/phishing":
-                self._send_json(phishing_check(data.get("url", "")))
+                self._send_json(phishing_check(self._str(data, "url")))
             elif self.path == "/api/omnicheck":
-                kind = data.get("kind", "")
+                kind = self._str(data, "kind")
                 if kind == "link":
-                    self._send_json(phishing_check(data.get("input", "")))
+                    self._send_json(phishing_check(self._str(data, "input")))
                 elif kind == "email":
-                    self._send_json(omnicheck_email(data.get("input", "")))
+                    self._send_json(omnicheck_email(self._str(data, "input")))
                 elif kind == "text":
-                    self._send_json(omnicheck_text(data.get("input", "")))
+                    self._send_json(omnicheck_text(self._str(data, "input")))
                 elif kind == "file":
                     try:
-                        raw = base64.b64decode(data.get("data", ""))
+                        raw = base64.b64decode(self._str(data, "data"), validate=False)
                     except Exception:
                         raw = b""
                     if len(raw) > 25_000_000:
                         self._send_json({"error": "File too large (25 MB limit)."})
                     else:
-                        self._send_json(omnicheck_file(data.get("filename", "file"), raw))
+                        self._send_json(omnicheck_file(self._str(data, "filename") or "file", raw))
                 else:
                     self._send_json({"error": "Unknown OmniCheck type."})
             elif self.path == "/api/code-scan":
-                if not (data.get("code") or "").strip():
+                if not self._str(data, "code").strip():
                     self._send_json({"error": "Paste some code first."})
                 else:
-                    self._send_json(code_scan(data.get("filename", ""), data["code"]))
+                    self._send_json(code_scan(self._str(data, "filename"), data["code"]))
             elif self.path == "/api/bruteforce":
-                self._send_json(brute_force_check(data.get("log", "")))
+                self._send_json(brute_force_check(self._str(data, "log")))
             elif self.path == "/api/internal-import":
-                self._send_json(internal_import(data.get("text", "")))
+                self._send_json(internal_import(self._str(data, "text")))
             elif self.path == "/api/history":
                 self._send_json({"items": load_history()})
             elif self.path == "/api/threat-status":
@@ -2440,8 +2573,10 @@ class Handler(BaseHTTPRequestHandler):
                 })
             elif self.path == "/api/settings":
                 if data.get("action") == "save":
-                    save_settings(data.get("virustotal_key"),
-                                  data.get("gsb_key"))
+                    vt = data.get("virustotal_key")
+                    gsb = data.get("gsb_key")
+                    save_settings(vt if isinstance(vt, str) else None,
+                                  gsb if isinstance(gsb, str) else None)
                 settings = load_settings()
                 self._send_json({
                     "virustotal_set": bool(settings["virustotal_key"]),
@@ -2450,8 +2585,38 @@ class Handler(BaseHTTPRequestHandler):
                     "gsb_masked": mask_key(settings["gsb_key"]),
                 })
             elif self.path == "/api/report":
-                scan = data.get("scan") or {}
+                scan = data.get("scan") if isinstance(data.get("scan"), dict) else {}
                 kind = data.get("kind", "txt")
+                # Sanitise client-supplied scan data before rendering.
+                findings_in = scan.get("findings") if isinstance(scan.get("findings"), list) else []
+                safe_findings = []
+                for f in findings_in[:500]:
+                    if not isinstance(f, dict):
+                        continue
+                    sev = f.get("severity") if f.get("severity") in SEVERITY_POINTS else "Info"
+                    safe_findings.append(finding(
+                        sev, str(f.get("title", ""))[:300],
+                        str(f.get("evidence", ""))[:2000],
+                        str(f.get("attacker", ""))[:2000],
+                        str(f.get("fix", ""))[:2000],
+                        str(f.get("category", "General"))[:80],
+                        str(f.get("command", ""))[:2000]))
+                ports_in = scan.get("ports") if isinstance(scan.get("ports"), list) else []
+                safe_ports = []
+                for p in ports_in[:200]:
+                    if isinstance(p, dict):
+                        safe_ports.append({
+                            "port": p.get("port") if isinstance(p.get("port"), int) else 0,
+                            "service": str(p.get("service", ""))[:60],
+                            "state": str(p.get("state", ""))[:30],
+                            "evidence": str(p.get("evidence", ""))[:500]})
+                scan = dict(scan)
+                scan["findings"] = safe_findings
+                scan["ports"] = safe_ports
+                scan["domain"] = str(scan.get("domain", ""))[:253]
+                scan["technology"] = [str(t)[:80] for t in (scan.get("technology") or [])
+                                       if isinstance(t, str)][:30] \
+                    if isinstance(scan.get("technology"), list) else []
                 meta = [("Target", scan.get("domain", "")),
                         ("Security Score", "%s/100 (Grade %s)" % (scan.get("score"), scan.get("grade"))),
                         ("Scanned", scan.get("scanned_at", "")),
@@ -2473,6 +2638,7 @@ class Handler(BaseHTTPRequestHandler):
                     ctype = "text/plain; charset=utf-8"
                 self.send_response(200)
                 self.send_header("Content-Type", ctype)
+                self._security_headers("default-src 'none'; frame-ancestors 'none'")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
